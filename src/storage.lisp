@@ -25,6 +25,8 @@
 (defgeneric store-save-activity (store direction activity))
 (defgeneric store-list-dead-letters (store))
 (defgeneric store-replay-dead-letter (store index))
+(defgeneric store-save-queue-jobs (store jobs))
+(defgeneric store-load-queue-jobs (store))
 
 (defmethod store-seen-p ((store memory-store) id)
   (bordeaux-threads:with-lock-held ((store-lock store))
@@ -54,6 +56,13 @@
                     for i from 0
                     unless (= i index) collect existing)))
       item)))
+
+(defmethod store-save-queue-jobs ((store memory-store) jobs)
+  (declare (ignore jobs))
+  nil)
+
+(defmethod store-load-queue-jobs ((store memory-store))
+  nil)
 
 (defmethod store-save-activity ((store memory-store) direction activity)
   (let ((id (or (jget activity "id") (random-id))))
@@ -192,3 +201,139 @@
         (setf (store-inbox store) (json-items (jget json "inbox")))
         (setf (store-outbox store) (json-items (jget json "outbox")))))
     node))
+
+(defclass sqlite-store (memory-store)
+  ((db-path :initarg :db-path :reader sqlite-store-db-path)))
+
+(defmacro with-sqlite-db ((db store) &body body)
+  `(sqlite:with-open-database (,db (sqlite-store-db-path ,store))
+     (ignore-errors (sqlite:set-busy-timeout ,db 5000))
+     ,@body))
+
+(defun make-sqlite-store (db-path)
+  (let ((store (make-instance 'sqlite-store :db-path db-path)))
+    (ensure-directories-exist db-path)
+    (sqlite:with-open-database (db db-path)
+      (ignore-errors (sqlite:set-busy-timeout db 5000))
+      (sqlite:execute-non-query db "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+      (sqlite:execute-non-query db "CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY)")
+      (sqlite:execute-non-query db "CREATE TABLE IF NOT EXISTS activities (id TEXT PRIMARY KEY, direction TEXT, body TEXT NOT NULL)")
+      (sqlite:execute-non-query db "CREATE TABLE IF NOT EXISTS dead_letters (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)")
+      (sqlite:execute-non-query db "CREATE TABLE IF NOT EXISTS keys (name TEXT PRIMARY KEY, pem TEXT NOT NULL)")
+      (sqlite:execute-non-query db "CREATE TABLE IF NOT EXISTS queue_jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL, next_time INTEGER NOT NULL)"))
+    store))
+
+(defmethod store-seen-p ((store sqlite-store) id)
+  (with-sqlite-db (db store)
+    (not (null (sqlite:execute-single db "SELECT 1 FROM seen WHERE id = ?" id)))))
+
+(defmethod store-mark-seen ((store sqlite-store) id)
+  (with-sqlite-db (db store)
+    (sqlite:execute-non-query db "INSERT OR IGNORE INTO seen(id) VALUES (?)" id)))
+
+(defmethod store-save-activity ((store sqlite-store) direction activity)
+  (let ((id (or (jget activity "id") (random-id))))
+    (with-sqlite-db (db store)
+      (sqlite:execute-non-query db "INSERT OR REPLACE INTO activities(id, direction, body) VALUES (?, ?, ?)"
+                                id direction (json-encode activity)))
+    id))
+
+(defmethod store-record-dead-letter ((store sqlite-store) payload reason)
+  (with-sqlite-db (db store)
+    (sqlite:execute-non-query db "INSERT INTO dead_letters(body) VALUES (?)"
+                              (json-encode (list (cons "reason" reason)
+                                                 (cons "payload" payload)
+                                                 (cons "time" (http-date)))))))
+
+(defmethod store-list-dead-letters ((store sqlite-store))
+  (with-sqlite-db (db store)
+    (mapcar (lambda (row) (json-decode (string-to-octets (first row))))
+            (sqlite:execute-to-list db "SELECT body FROM dead_letters ORDER BY id DESC"))))
+
+(defmethod store-replay-dead-letter ((store sqlite-store) index)
+  (let ((letters (store-list-dead-letters store)))
+    (let ((item (nth index letters)))
+      (when item
+        (with-sqlite-db (db store)
+          (let* ((rows (sqlite:execute-to-list db "SELECT id, body FROM dead_letters ORDER BY id DESC"))
+                 (row (nth index rows)))
+            (when row
+              (sqlite:execute-non-query db "DELETE FROM dead_letters WHERE id = ?" (first row))))))
+      item)))
+
+(defun sqlite-put-kv (store key value)
+  (with-sqlite-db (db store)
+    (sqlite:execute-non-query db "INSERT OR REPLACE INTO kv(key, value) VALUES (?, ?)" key value)))
+
+(defun sqlite-get-kv (store key)
+  (with-sqlite-db (db store)
+    (sqlite:execute-single db "SELECT value FROM kv WHERE key = ?" key)))
+
+(defmethod store-persist-node ((store sqlite-store) node)
+  (dolist (user (node-users node))
+    (when (and (user-local user) (user-private-key user))
+      (let* ((parts (ironclad:destructure-private-key (user-private-key user)))
+             (n (getf parts :n)) (d (getf parts :d))
+             (p (getf parts :p)) (q (getf parts :q))
+             (phi (* (1- p) (1- q)))
+             (e (modular-inverse d phi))
+             (pem (rsa-private-key-pem (user-private-key user) e)))
+        (with-sqlite-db (db store)
+          (sqlite:execute-non-query db "INSERT OR REPLACE INTO keys(name, pem) VALUES (?, ?)"
+                                    (user-name user) pem)))))
+  (sqlite-put-kv store "users" (json-encode (coerce (mapcar #'user->json (node-users node)) 'vector)))
+  (sqlite-put-kv store "posts" (json-encode (coerce (mapcar #'post->json (node-posts node)) 'vector)))
+  (sqlite-store-db-path store))
+
+(defmethod store-load-node ((store sqlite-store) node)
+  (let ((users-json (sqlite-get-kv store "users"))
+        (posts-json (sqlite-get-kv store "posts")))
+    (when users-json
+      (bordeaux-threads:with-lock-held ((node-lock node))
+        (setf (node-users node)
+              (mapcar
+               (lambda (user-json)
+                 (let* ((name (jget user-json "name"))
+                        (pem (sqlite:with-open-database (db (sqlite-store-db-path store))
+                               (sqlite:execute-single db "SELECT pem FROM keys WHERE name = ?" name)))
+                        (private-key
+                          (when pem
+                            (ignore-errors
+                              (let* ((blocks (pem-blocks pem))
+                                     (block (assoc "RSA PRIVATE KEY" blocks :test #'string=))
+                                     (der (and block (base64-decode (cdr block)))))
+                                (when der
+                                  (multiple-value-bind (content-index end) (der-read-sequence der 0)
+                                    (declare (ignore end))
+                                    (multiple-value-bind (version idx) (der-read-integer der content-index)
+                                      (declare (ignore version))
+                                      (multiple-value-bind (n idx2) (der-read-integer der idx)
+                                        (multiple-value-bind (e idx3) (der-read-integer der idx2)
+                                          (declare (ignore e))
+                                          (multiple-value-bind (d idx4) (der-read-integer der idx3)
+                                            (multiple-value-bind (p idx5) (der-read-integer der idx4)
+                                              (multiple-value-bind (q idx6) (der-read-integer der idx5)
+                                                (declare (ignore idx6))
+                                                (ironclad:make-private-key :rsa :d d :n n :p p :q q))))))))))))))
+                   (json->user user-json private-key)))
+               (json-items (json-decode (string-to-octets users-json))))))
+        (when posts-json
+          (setf (node-posts node)
+                (mapcar #'json->post (json-items (json-decode (string-to-octets posts-json))))))))
+    node)
+
+(defmethod store-save-queue-jobs ((store sqlite-store) jobs)
+  (with-sqlite-db (db store)
+    (sqlite:execute-non-query db "DELETE FROM queue_jobs")
+    (dolist (job jobs)
+      (let ((id (or (jget job "id") (random-id)))
+            (next-time (or (jget job "nextTime") 0)))
+        (sqlite:execute-non-query db "INSERT OR REPLACE INTO queue_jobs(id, body, next_time) VALUES (?, ?, ?)"
+                                  id (json-encode job) next-time))))
+  jobs)
+
+(defmethod store-load-queue-jobs ((store sqlite-store))
+  (with-sqlite-db (db store)
+    (mapcar (lambda (row)
+              (json-decode (string-to-octets (second row))))
+            (sqlite:execute-to-list db "SELECT id, body, next_time FROM queue_jobs ORDER BY next_time ASC, rowid ASC"))))

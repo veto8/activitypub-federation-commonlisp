@@ -28,27 +28,37 @@
 
 (defvar *nodes* (make-hash-table :test #'equal))
 
-(defun make-node-state (domain name)
-  (let* ((keypair (generate-keypair))
-         (id (format nil "http://~A/~A" domain name))
-         (inbox (format nil "http://~A/~A/inbox" domain name))
-         (user (make-user :name name
-                          :id id
-                          :inbox inbox
-                          :public-key-pem (getf keypair :public-pem)
-                          :private-key (getf keypair :private)
-                          :local t
-                          :followers '()))
-         (node (make-node :domain domain
+(defun make-node-state (domain name &key (store (make-memory-store)) queue
+                                       (queue-workers 1))
+  (let* ((node (make-node :domain domain
                           :port (parse-integer
                                  (subseq domain (1+ (position #\: domain))))
                           :name name
-                          :users (list user)
+                          :users '()
                           :posts '()
                           :lock (bordeaux-threads:make-lock (format nil "~A-lock" name))
-                          :store (make-memory-store)
+                          :store store
                           :queue nil)))
     (setf (gethash domain *nodes*) node)
+    (when store
+      (store-load-node store node))
+    (unless (local-user node)
+      (let* ((keypair (generate-keypair))
+             (id (format nil "http://~A/~A" domain name))
+             (inbox (format nil "http://~A/~A/inbox" domain name))
+             (user (make-user :name name
+                              :id id
+                              :inbox inbox
+                              :public-key-pem (getf keypair :public-pem)
+                              :private-key (getf keypair :private)
+                              :local t
+                              :followers '())))
+        (add-user node user)))
+    (setf (node-queue node)
+          (or queue
+              (make-delivery-queue :workers queue-workers :store store)))
+    (when store
+      (store-persist-node store node))
     node))
 
 (defun find-node (domain)

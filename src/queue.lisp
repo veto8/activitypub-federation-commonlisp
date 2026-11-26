@@ -19,11 +19,12 @@
    (max-attempts :initarg :max-attempts :initform 5 :reader queue-max-attempts)
    (base-delay :initarg :base-delay :initform 2 :reader queue-base-delay)
    (workers :initarg :workers :initform 1 :reader queue-workers)
-   (path :initarg :path :initform nil :accessor queue-path)))
+   (path :initarg :path :initform nil :accessor queue-path)
+   (store :initarg :store :initform nil :accessor queue-store)))
 
-(defun make-delivery-queue (&key (max-attempts 5) (base-delay 2) (workers 1) path)
+(defun make-delivery-queue (&key (max-attempts 5) (base-delay 2) (workers 1) path store)
   (make-instance 'delivery-queue :max-attempts max-attempts :base-delay base-delay
-                                :workers workers :path path))
+                                :workers workers :path path :store store))
 
 (defun job->json (job)
   (list (cons "id" (delivery-job-id job))
@@ -44,16 +45,25 @@
                      :last-error (jget json "lastError")))
 
 (defun persist-queue (queue)
-  (when (queue-path queue)
-    (write-json-file (queue-path queue)
-                     (list (cons "jobs" (coerce (mapcar #'job->json (queue-jobs queue)) 'vector))))))
+  (cond
+    ((queue-store queue)
+     (store-save-queue-jobs (queue-store queue)
+                            (mapcar #'job->json (queue-jobs queue))))
+    ((queue-path queue)
+     (write-json-file (queue-path queue)
+                      (list (cons "jobs" (coerce (mapcar #'job->json (queue-jobs queue)) 'vector)))))))
 
 (defun load-queue (queue)
-  (when (and (queue-path queue) (probe-file (queue-path queue)))
-    (let ((json (read-json-file (queue-path queue))))
-      (when json
-        (setf (queue-jobs queue)
-              (mapcar #'json->job (json-items (jget json "jobs"))))))))
+  (cond
+    ((queue-store queue)
+     (let ((jobs (store-load-queue-jobs (queue-store queue))))
+       (when jobs
+         (setf (queue-jobs queue) (mapcar #'json->job jobs)))))
+    ((and (queue-path queue) (probe-file (queue-path queue)))
+     (let ((json (read-json-file (queue-path queue))))
+       (when json
+         (setf (queue-jobs queue)
+               (mapcar #'json->job (json-items (jget json "jobs")))))))))
 
 (defun enqueue-delivery (queue actor-id inbox-url body &key (id (random-id)))
   (bordeaux-threads:with-lock-held ((queue-lock queue))

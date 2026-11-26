@@ -11,12 +11,17 @@
            #:post
            #:memory-store
            #:file-store
+           #:sqlite-store
            #:make-memory-store
            #:make-file-store
+           #:make-sqlite-store
            #:delivery-queue
            #:make-delivery-queue
            #:start-delivery-queue
-           #:stop-delivery-queue))
+           #:stop-delivery-queue
+           #:store-list-dead-letters
+           #:store-replay-dead-letter
+           #:replay-dead-letter-to-queue))
 
 (in-package #:activitypub-federation-commonlisp)
 

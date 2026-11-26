@@ -1,16 +1,25 @@
 (in-package #:activitypub-federation-commonlisp)
 
-(defun start-demo ()
+(defun start-demo (&key data-dir)
   (maphash (lambda (domain node)
              (declare (ignore domain))
+             (stop-delivery-queue (node-queue node))
              (stop-node-server node))
            *nodes*)
   (clrhash *nodes*)
-  (let ((alpha (make-node-state "localhost:8001" "alpha"))
-        (beta (make-node-state "localhost:8002" "beta")))
+  (let* ((alpha-store (if data-dir
+                          (make-sqlite-store (merge-pathnames "alpha.db" data-dir))
+                          (make-memory-store)))
+         (beta-store (if data-dir
+                         (make-sqlite-store (merge-pathnames "beta.db" data-dir))
+                         (make-memory-store)))
+         (alpha (make-node-state "localhost:8001" "alpha" :store alpha-store))
+         (beta (make-node-state "localhost:8002" "beta" :store beta-store)))
     (start-node-server alpha)
     (start-node-server beta)
     (format t "Local instances started on localhost:8001 and localhost:8002~%")
+    (when data-dir
+      (format t "Using sqlite stores in ~A~%" data-dir))
     (sleep 0.3)
     (values alpha beta)))
 
@@ -44,8 +53,8 @@
         (format t "Test completed~%")
         received))))
 
-(defun main (&key keep-running)
-  (multiple-value-bind (alpha beta) (start-demo)
+(defun main (&key keep-running data-dir)
+  (multiple-value-bind (alpha beta) (start-demo :data-dir data-dir)
     (unwind-protect
         (progn
           (run-scenario alpha beta)

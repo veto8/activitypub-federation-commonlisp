@@ -19,16 +19,18 @@ instances in one SBCL process and demonstrates the federation loop end to end.
 
 ## Production plumbing (initial increment)
 
-- Pluggable store interface: `memory-store` and `file-store`
-- Inbox deduplication by activity `id` via store seen-set
-- Delivery queue with retry backoff and dead-letter recording (`src/queue.lisp`)
-- Node snapshot persistence/load hooks for file-backed stores
+- Pluggable store interface: `memory-store`, `file-store` and `sqlite-store` (SQLite3)
+- DB-backed actors/users/posts/followers, inbox/outbox activity records, deduplication by activity `id`
+- Durable delivery queue with SQLite/file persistence, retry backoff, dead-letter recording/replay, configurable workers
+- Node snapshot persistence/load hooks, local private-key persistence and restore on restart
 
-## Still not ported
+## Still not ported / gaps
 
-- The full Rust crate API, traits and generic fetch/collection helpers
+- Full Rust crate API, traits and generic fetch/collection helpers
 - actix-web support
-- Database-backed persistence, distributed queue workers, SSRF hardening and full production hardening
+- Encrypted private-key-at-rest/KMS secret envelope, key rotation
+- DB migrations/schema versioning and admin/inspection API
+- Distributed queue workers, stronger idempotency guarantees, SSRF hardening and full production hardening
 
 This keeps the same split as the Rust project: protocol mechanics in `src/federation.lisp`,
 HTTP wiring in `src/server.lisp`, and application data plus the demo scenario in
@@ -39,7 +41,8 @@ HTTP wiring in `src/server.lisp`, and application data plus the demo scenario in
 - SBCL
 - Quicklisp
 - Quicklisp libraries: Hunchentoot, Dexador, QURI, cl-json, cl-base64, Ironclad,
-  local-time, Babel and Bordeaux threads
+  local-time, Babel, Bordeaux threads and sqlite (cl-sqlite)
+- SQLite3 library available on the system (for `sqlite-store`)
 
 ## Run
 
@@ -61,6 +64,12 @@ To keep both HTTP servers running after the scenario:
 sbcl --script main.lisp -- --keep-running
 ```
 
+To use SQLite-backed persistence:
+
+```sh
+sbcl --script main.lisp -- --data-dir ./data
+```
+
 The demo prints the follow exchange, then the post received by alpha, then stops the
 servers unless `--keep-running` is passed.
 
@@ -70,7 +79,9 @@ servers unless `--keep-running` is passed.
 - `main.lisp` — Quicklisp loader and launcher
 - `src/util.lisp` — JSON, Base64, URL and date helpers
 - `src/crypto.lisp` — RSA keys, PEM/DER encoding, signing and verification
-- `src/model.lisp` — in-memory node, user and post structures
+- `src/model.lisp` — node, user and post structures
+- `src/storage.lisp` — memory/file/sqlite stores, dedupe, dead letters, persistence
+- `src/queue.lisp` — durable delivery queue, retries, dead letters, workers
 - `src/federation.lisp` — WebFinger, activity building, delivery and inbox verification
 - `src/server.lisp` — Hunchentoot acceptor and HTTP routes
 - `src/demo.lisp` — two-instance scenario
