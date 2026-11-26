@@ -1,0 +1,105 @@
+(in-package #:activitypub-federation-commonlisp)
+
+(defclass federation-acceptor (hunchentoot:acceptor)
+  ((node :initarg :node :reader acceptor-node)))
+
+(defun method-name ()
+  (string-downcase (symbol-name (hunchentoot:request-method*))))
+
+(defun path-parts (path)
+  (remove "" (split-string path #\/) :test #'string=))
+
+(defun request-headers ()
+  (list (cons "host" (or (hunchentoot:header-in* "Host") ""))
+        (cons "content-type" (or (hunchentoot:header-in* "Content-Type") ""))
+        (cons "digest" (or (hunchentoot:header-in* "Digest") ""))
+        (cons "date" (or (hunchentoot:header-in* "Date") ""))
+        (cons "signature" (or (hunchentoot:header-in* "Signature") ""))))
+
+(defun respond-json (object content-type &optional (status 200))
+  (setf (hunchentoot:content-type*) content-type
+        (hunchentoot:return-code*) status)
+  (setf (hunchentoot:header-out "Vary") "Accept")
+  (json-encode object))
+
+(defun respond-error (status message)
+  (setf (hunchentoot:content-type*) "text/plain; charset=utf-8"
+        (hunchentoot:return-code*) status)
+  message)
+
+(defun handle-webfinger-request (node uri)
+  (declare (ignore uri))
+  (let* ((resource (or (hunchentoot:get-parameter "resource")
+                       (let ((query (decode-query (hunchentoot:request-uri*))))
+                         (cdr (assoc "resource" query :test #'string=)))))
+         (at (and resource (position #\@ resource))))
+    (unless (and resource
+                 (string-starts-with-p resource "acct:")
+                 at)
+      (fail 400 "Invalid WebFinger resource: ~S" resource))
+    (let ((name (subseq resource 5 at))
+          (domain (subseq resource (1+ at))))
+      (unless (string= domain (node-domain node))
+        (fail 400 "WebFinger resource has the wrong domain"))
+      (let ((user (find-user-by-name node name)))
+        (unless (and user (user-local user))
+          (fail 404 "Unknown user ~A" name))
+        (respond-json (webfinger-json node resource user)
+                      +webfinger-content-type+)))))
+
+(defun handle-actor-request (node name)
+  (let ((user (find-user-by-name node name)))
+    (unless (and user (user-local user))
+      (fail 404 "Unknown user ~A" name))
+    (respond-json (actor-json node user) +activity-content-type+)))
+
+(defun handle-inbox-request (node name)
+  (let ((user (find-user-by-name node name)))
+    (unless (and user (user-local user))
+      (fail 404 "Unknown user ~A" name))
+    (let* ((body (or (hunchentoot:raw-post-data :force-binary t) #()))
+           (headers (request-headers))
+           (path (url-path (hunchentoot:request-uri*))))
+      (receive-activity node headers path body)
+      (setf (hunchentoot:return-code*) 202)
+      "")))
+
+(defmethod hunchentoot:acceptor-dispatch-request
+    ((acceptor federation-acceptor) request)
+  (declare (ignore request))
+  (let* ((node (acceptor-node acceptor))
+         (method (method-name))
+         (uri (hunchentoot:request-uri*))
+         (parts (path-parts (url-path uri))))
+    (handler-case
+        (cond
+          ((and (string= method "get")
+                (string= (url-path uri) "/.well-known/webfinger"))
+           (handle-webfinger-request node uri))
+          ((and (string= method "get") (= (length parts) 1))
+           (handle-actor-request node (first parts)))
+          ((and (string= method "post") (= (length parts) 2)
+                (string= (second parts) "inbox"))
+           (handle-inbox-request node (first parts)))
+          (t (respond-error 404 "Not found")))
+      (federation-error (condition)
+        (respond-error (federation-error-status condition)
+                       (federation-error-message condition)))
+      (error (condition)
+        (respond-error 500 (format nil "Internal error: ~A" condition))))))
+
+(defun start-node-server (node)
+  (when (node-acceptor node)
+    (hunchentoot:stop (node-acceptor node)))
+  (let ((acceptor (make-instance 'federation-acceptor
+                                 :port (node-port node)
+                                 :address "127.0.0.1"
+                                 :node node)))
+    (setf (node-acceptor node) acceptor)
+    (hunchentoot:start acceptor)
+    acceptor))
+
+(defun stop-node-server (node)
+  (when (node-acceptor node)
+    (hunchentoot:stop (node-acceptor node))
+    (setf (node-acceptor node) nil)))

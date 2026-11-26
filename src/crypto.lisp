@@ -1,0 +1,232 @@
+(in-package #:activitypub-federation-commonlisp)
+
+(defparameter +rsa-encryption-oid+ #(42 134 72 134 247 13 1 1 1))
+
+(defparameter +sha256-digest-info+
+  #(48 49 48 13 6 9 96 134 72 1 101 3 4 2 1 5 0 4 32))
+
+(defun bytes-append (&rest arrays)
+  (apply #'concatenate '(vector (unsigned-byte 8)) arrays))
+
+(defun der-length-bytes (length)
+  (if (< length 128)
+      (vector length)
+      (let ((octets '()))
+        (loop for value = length then (ash value -8)
+              until (zerop value)
+              do (push (ldb (byte 8 0) value) octets))
+        (bytes-append (vector (+ 128 (length octets))) (coerce octets 'vector)))))
+
+(defun der-tlv (tag content)
+  (bytes-append (vector tag) (der-length-bytes (length content)) content))
+
+(defun der-integer (value)
+  (let* ((octets (ironclad:integer-to-octets value))
+         (octets (if (zerop (length octets)) #(0) octets)))
+    (if (logbitp 7 (aref octets 0))
+        (der-tlv 2 (bytes-append #(0) octets))
+        (der-tlv 2 octets))))
+
+(defun der-rsa-public-key (n e)
+  (der-tlv 48 (bytes-append (der-integer n) (der-integer e))))
+
+(defun der-rsa-algorithm-identifier ()
+  (der-tlv 48 (bytes-append (der-tlv 6 +rsa-encryption-oid+) #(5 0))))
+
+(defun der-subject-public-key-info (public-key)
+  (let ((parts (ironclad:destructure-public-key public-key)))
+    (der-tlv 48
+             (bytes-append (der-rsa-algorithm-identifier)
+                           (der-tlv 3 (bytes-append #(0)
+                                                    (der-rsa-public-key (getf parts :n)
+                                                                        (getf parts :e))))))))
+
+(defun modular-inverse (value modulus)
+  (labels ((egcd (a b)
+             (if (zerop b)
+                 (values a 1 0)
+                 (multiple-value-bind (g x y) (egcd b (mod a b))
+                   (values g y (- x (* (floor a b) y)))))))
+    (multiple-value-bind (g x ignored) (egcd value modulus)
+      (declare (ignore ignored))
+      (unless (= g 1) (error "No modular inverse for ~D modulo ~D" value modulus))
+      (mod x modulus))))
+
+(defun der-rsa-private-key (private-key public-exponent)
+  (let* ((parts (ironclad:destructure-private-key private-key))
+         (n (getf parts :n))
+         (d (getf parts :d))
+         (p (getf parts :p))
+         (q (getf parts :q))
+         (dp (mod d (1- p)))
+         (dq (mod d (1- q)))
+         (qinv (modular-inverse q p)))
+    (der-tlv 48
+             (bytes-append (der-integer 0)
+                           (der-integer n)
+                           (der-integer public-exponent)
+                           (der-integer d)
+                           (der-integer p)
+                           (der-integer q)
+                           (der-integer dp)
+                           (der-integer dq)
+                           (der-integer qinv)))))
+
+(defun pem-wrap (label der)
+  (let ((base64 (base64-encode der)))
+    (with-output-to-string (out)
+      (format out "-----BEGIN ~A-----~%" label)
+      (loop for start from 0 below (length base64) by 64
+            do (format out "~A~%" (subseq base64 start (min (+ start 64) (length base64)))))
+      (format out "-----END ~A-----~%" label))))
+
+(defun rsa-public-key-pem (public-key)
+  (pem-wrap "PUBLIC KEY" (der-subject-public-key-info public-key)))
+
+(defun rsa-private-key-pem (private-key public-exponent)
+  (pem-wrap "RSA PRIVATE KEY" (der-rsa-private-key private-key public-exponent)))
+
+(defun generate-keypair ()
+  (multiple-value-bind (private public)
+      (ironclad:generate-key-pair :rsa :num-bits 2048)
+    (let ((parts (ironclad:destructure-public-key public)))
+      (list :private private
+            :public public
+            :public-pem (rsa-public-key-pem public)
+            :private-pem (rsa-private-key-pem private (getf parts :e))))))
+
+(defun pem-blocks (pem)
+  (let ((lines (split-string pem #\Newline))
+        (blocks '())
+        (label nil)
+        (data ""))
+    (dolist (line lines)
+      (let ((trimmed (trim-string line)))
+        (cond
+          ((and (string-starts-with-p trimmed "-----BEGIN ")
+                (string-ends-with-p trimmed "-----"))
+           (setf label (subseq trimmed 11 (- (length trimmed) 5))
+                 data ""))
+          ((and label
+                (string-starts-with-p trimmed "-----END "))
+           (push (cons label data) blocks)
+           (setf label nil
+                 data ""))
+          (label
+           (setf data (concatenate 'string data trimmed))))))
+    (nreverse blocks)))
+
+(defun der-read-length (octets index)
+  (let ((byte (aref octets index)))
+    (if (< byte 128)
+        (values byte (1+ index))
+        (let* ((count (ldb (byte 7 0) byte))
+               (length 0))
+          (loop for i from (1+ index) below (+ 1 index count)
+                do (setf length (+ (* length 256) (aref octets i))))
+          (values length (+ 1 index count))))))
+
+(defun der-read-tlv (octets index)
+  (let ((tag (aref octets index)))
+    (multiple-value-bind (length content-index) (der-read-length octets (1+ index))
+      (values tag content-index (+ content-index length)))))
+
+(defun der-read-integer (octets index)
+  (multiple-value-bind (tag content-index end) (der-read-tlv octets index)
+    (unless (= tag 2)
+      (fail 400 "Expected DER INTEGER"))
+    (let ((value 0))
+      (loop for i from content-index below end
+            do (setf value (+ (* value 256) (aref octets i))))
+      (when (and (> end content-index) (logbitp 7 (aref octets content-index)))
+        (let ((modulus (ash 1 (* 8 (- end content-index)))))
+          (setf value (- value modulus))))
+      (values value end))))
+
+(defun der-read-sequence (octets index)
+  (multiple-value-bind (tag content-index end) (der-read-tlv octets index)
+    (unless (= tag 48)
+      (fail 400 "Expected DER SEQUENCE"))
+    (values content-index end)))
+
+(defun der-skip (octets index)
+  (multiple-value-bind (tag content-index end) (der-read-tlv octets index)
+    (declare (ignore tag content-index))
+    end))
+
+(defun der-read-rsa-public-key (octets index)
+  (multiple-value-bind (content-index end) (der-read-sequence octets index)
+    (declare (ignore end))
+    (multiple-value-bind (n after-n) (der-read-integer octets content-index)
+      (multiple-value-bind (e after-e) (der-read-integer octets after-n)
+        (declare (ignore after-e))
+        (ironclad:make-public-key :rsa :n n :e e)))))
+
+(defun der-read-subject-public-key-info (octets)
+  (multiple-value-bind (content-index end) (der-read-sequence octets 0)
+    (declare (ignore end))
+    (let ((after-algorithm (der-skip octets content-index)))
+      (multiple-value-bind (tag bit-index bit-end) (der-read-tlv octets after-algorithm)
+        (declare (ignore bit-end))
+        (unless (= tag 3)
+          (fail 400 "Expected DER BIT STRING in SubjectPublicKeyInfo"))
+        (let ((unused-bits (aref octets bit-index)))
+          (unless (zerop unused-bits)
+            (fail 400 "Unsupported public key BIT STRING"))
+          (der-read-rsa-public-key octets (1+ bit-index)))))))
+
+(defun read-public-key (pem)
+  (let* ((blocks (pem-blocks pem))
+         (block (or (assoc "PUBLIC KEY" blocks :test #'string=)
+                    (assoc "RSA PUBLIC KEY" blocks :test #'string=)
+                    (first blocks))))
+    (unless block
+      (fail 400 "No PEM block found in actor public key"))
+    (let ((der (base64-decode (cdr block))))
+      (handler-case
+          (if (string= (car block) "RSA PUBLIC KEY")
+              (der-read-rsa-public-key der 0)
+              (handler-case
+                  (der-read-subject-public-key-info der)
+                (error ()
+                  (der-read-rsa-public-key der 0))))
+        (error (condition)
+          (fail 400 "Could not parse actor public key: ~A" condition))))))
+
+(defun pkcs1-v1-5-block (digest key-length)
+  (let ((padding (- key-length 3 (length +sha256-digest-info+) (length digest))))
+    (when (minusp padding)
+      (error "RSA key is too short for a SHA-256 signature"))
+    (bytes-append #(0 1)
+                  (make-array padding :element-type '(unsigned-byte 8)
+                                      :initial-element 255)
+                  #(0)
+                  +sha256-digest-info+
+                  digest)))
+
+(defun rsa-sign-string (string private-key)
+  (let* ((message (string-to-octets string))
+         (parts (ironclad:destructure-private-key private-key))
+         (key-length (length (ironclad:integer-to-octets (getf parts :n))))
+         (block (pkcs1-v1-5-block (sha256-octets message) key-length)))
+    (ironclad:sign-message private-key block)))
+
+(defun rsa-verify-string (string public-key signature)
+  (let* ((message (string-to-octets string))
+         (parts (ironclad:destructure-public-key public-key))
+         (key-length (length (ironclad:integer-to-octets (getf parts :n))))
+         (block (pkcs1-v1-5-block (sha256-octets message) key-length)))
+    (handler-case
+        (ironclad:verify-signature public-key block signature)
+      (error () nil))))
+
+(defun constant-time-string-equal (a b)
+  (let ((diff (logxor (length a) (length b))))
+    (loop for index from 0 below (min (length a) (length b))
+          do (setf diff (logior diff (logxor (char-code (aref a index))
+                                             (char-code (aref b index))))))
+    (zerop diff)))
+
+(defun digest-matches-p (digest-header octets)
+  (let ((expected (concatenate 'string "SHA-256=" (sha256-base64 octets))))
+    (constant-time-string-equal digest-header expected)))
